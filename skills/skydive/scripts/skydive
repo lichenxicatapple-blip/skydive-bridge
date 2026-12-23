@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""CLI wrapper for SkydiveBridge.app (`skydive status | auth | inspect | open | run | stop`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import sys
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from skydive_client import (  # noqa: E402
+    __version__,
+    PermissionNotGrantedError,
+    ScreenLockedError,
+    Skydive,
+    SkydiveError,
+    format_compact_tree,
+)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Local programmatic controller for OpenAI Skydive on macOS")
+    parser.add_argument("-V", "--version", action="version", version=f"skydive-bridge {__version__}")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_status = sub.add_parser("status", help="Show SkydiveBridge trust status and live Skydive session state")
+    p_status.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_auth = sub.add_parser("auth", help="Trigger macOS Accessibility authorization prompt for SkydiveBridge.app")
+    p_auth.add_argument("--no-open-settings", action="store_true", help="Do not open System Settings pane")
+
+    p_inspect = sub.add_parser("inspect", help="Dump live AXUIElement tree of Skydive or ChatGPT")
+    p_inspect.add_argument("--app", default="skydive", choices=["skydive", "chatgpt"], help="Target app")
+    p_inspect.add_argument("--depth", type=int, default=10, help="Max AX tree depth")
+    p_inspect.add_argument("--menu", action="store_true", help="Include Session menu hierarchy")
+    p_inspect.add_argument("--no-activate", action="store_true", help="Do not activate Skydive before inspecting")
+    p_inspect.add_argument("--compact", action="store_true", help="Human-readable compact tree view")
+
+    sub.add_parser("open", help="Wake Skydive Composer in silent text mode")
+
+    p_run = sub.add_parser("run", help="Submit a task to Skydive and wait for completion + result")
+    p_run.add_argument("prompt", help="Task prompt to send to Skydive")
+    p_run.add_argument("--timeout", type=float, default=180.0, help="Timeout in seconds (default: 180)")
+    p_run.add_argument(
+        "--mode",
+        default="sink",
+        choices=["sink", "action", "file"],
+        help="'sink' (default): self-closing floating receiver box (zero TextEdit); 'action': UI action only",
+    )
+    p_run.add_argument("--expect-json", action="store_true", help="Ask Skydive for JSON output and parse into `data`")
+    p_run.add_argument(
+        "--corner",
+        default="bottom-right",
+        choices=["bottom-right", "bottom-left", "top-right", "top-left"],
+        help="Screen corner for SkydiveSink floating receiver card",
+    )
+    p_run.add_argument("--result-file", default=None, help="Optional destination path to save the output file")
+    p_run.add_argument("--interrupt", action="store_true", help="Interrupt existing running Skydive session first")
+    p_run.add_argument("--no-stop-on-timeout", action="store_true", help="Do not stop Skydive on timeout")
+    p_run.add_argument("--verbose", action="store_true", help="Stream live execution state transitions to stderr")
+    p_run.add_argument("--json", action="store_true", help="Output full SkydiveResult envelope as JSON")
+
+    sub.add_parser("stop", help="Stop active Skydive execution via Session -> Stop Skydive")
+    sub.add_parser("bridge-stop", help="Stop background SkydiveBridge.app daemon")
+
+    p_rpc = sub.add_parser("rpc", help="Send a raw JSON-RPC call to SkydiveBridge.app")
+    p_rpc.add_argument("method", help="RPC method name")
+    p_rpc.add_argument("--params", default="{}", help="JSON object string for params")
+
+    args = parser.parse_args()
+    client = Skydive()
+
+    try:
+        if args.cmd == "status":
+            st = client.status()
+            if args.json:
+                print(json.dumps(st, ensure_ascii=False, indent=2))
+            else:
+                print(f"SkydiveBridge PID : {st.get('bridgePid')} (trusted={st.get('trusted')})")
+                print(f"App Bundle        : {st.get('bridgeBundlePath')}")
+                sess = st.get("skydiveSession")
+                if sess:
+                    print(
+                        f"Skydive Session   : composer_open={sess['composer_open']}, "
+                        f"busy={sess['busy']}, paused={sess['paused']}, voice_active={sess['voice_active']}"
+                    )
+                    if sess.get("usage_text"):
+                        print(f"Usage             : {sess['usage_text']}")
+                print(f"Running Apps ({len(st.get('apps', []))}):")
+                for a in st.get("apps", []):
+                    print(f"  - {a['bundleId']} (pid={a['pid']}, name={a['name']}, active={a['isActive']})")
+            return 0
+
+        if args.cmd == "auth":
+            res = client.request_permission(open_settings=not args.no_open_settings)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            if not res.get("trusted"):
+                print(
+                    "\n请在弹出的 macOS「系统设置 → 隐私与安全性 → 辅助功能」中打开 SkydiveBridge 开关。",
+                    file=sys.stderr,
+                )
+            return 0
+
+        if args.cmd == "inspect":
+            res = client.inspect(
+                app=args.app,
+                max_depth=args.depth,
+                include_menu_bar=args.menu,
+                activate=not args.no_activate,
+            )
+            if args.compact:
+                print(f"# {res.get('bundleId')}")
+                for line in format_compact_tree(res["tree"]):
+                    print(line)
+            else:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.cmd == "open":
+            state = client.ensure_open()
+            print(json.dumps(state.to_dict(), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.cmd == "run":
+            prev_key = [None]
+
+            def _progress(info: dict) -> None:
+                if not args.verbose:
+                    return
+                state_key = (info["busy"], info["paused"], info["file_ready"], info["usage"])
+                if state_key != prev_key[0]:
+                    prev_key[0] = state_key
+                    print(
+                        f"[{info['elapsed_sec']}s] busy={info['busy']} paused={info['paused']} "
+                        f"file_ready={info['file_ready']} usage={info['usage']!r}",
+                        file=sys.stderr,
+                    )
+
+            result = client.run(
+                args.prompt,
+                timeout_sec=args.timeout,
+                mode=args.mode,
+                expect_json=args.expect_json,
+                sink_corner=args.corner,
+                result_file=args.result_file,
+                interrupt_if_busy=args.interrupt,
+                stop_on_timeout=not args.no_stop_on_timeout,
+                on_progress=_progress,
+            )
+            if args.json:
+                print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+            else:
+                if not result.ok:
+                    print(f"[{result.task_status.upper()}] {result.reply}", file=sys.stderr)
+                elif result.data is not None:
+                    print(json.dumps(result.data, ensure_ascii=False, indent=2))
+                elif result.reply:
+                    print(result.reply)
+                else:
+                    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+            if result.ok:
+                return 0
+            if result.task_status == "timeout":
+                return 2
+            if result.task_status == "blocked":
+                return 5
+            return 6
+
+        if args.cmd == "stop":
+            print(json.dumps(client.stop(), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.cmd == "bridge-stop":
+            print(json.dumps(client.stop_bridge(), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.cmd == "rpc":
+            params = json.loads(args.params)
+            res = client.transport.call(args.method, params)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+    except PermissionNotGrantedError as e:
+        print(f"ERROR [PermissionNotGranted]: {e}", file=sys.stderr)
+        return 3
+    except ScreenLockedError as e:
+        print(f"ERROR [ScreenLocked]: {e}", file=sys.stderr)
+        return 4
+    except SkydiveError as e:
+        print(f"ERROR [{e.code}]: {e}", file=sys.stderr)
+        return 1
+    finally:
+        client.transport.close()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

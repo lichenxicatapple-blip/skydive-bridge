@@ -1,0 +1,21 @@
+# Personal local snapshots & scratch experiments (never commit)
+/backup/
+/experiments/
+/.runs/
+
+# Build & distribution artifacts
+/build/
+/dist/
+*.app/
+*.zip
+*.tar.gz
+
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# macOS
+.DS_Store

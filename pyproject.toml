@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skydive-bridge"
+version = "0.1.0"
+description = "Programmatic CLI, Python SDK, and Agent Skill for OpenAI Skydive on macOS."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [
+  { name = "Chenxi Li" }
+]
+keywords = ["skydive", "macos", "accessibility", "gui-automation", "agent-skills", "openai"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: MacOS X",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/lichenxicatapple-blip/skydive-bridge"
+Repository = "https://github.com/lichenxicatapple-blip/skydive-bridge"
+Issues = "https://github.com/lichenxicatapple-blip/skydive-bridge/issues"
+
+[tool.setuptools]
+package-dir = { "" = "skills/skydive/scripts" }
+py-modules = ["skydive_client"]

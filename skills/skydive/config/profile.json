@@ -1,0 +1,25 @@
+{
+  "skydive_bundle_id": "com.openai.sky.dive",
+  "chatgpt_bundle_id": "com.openai.codex",
+  "spool_dir": "~/Documents/Skydive",
+  "menu_paths": {
+    "composer_toggle": "AXMenuBar[0]/AXChildren[4]/AXChildren[0]/AXChildren[0]",
+    "voice_toggle": "AXMenuBar[0]/AXChildren[4]/AXChildren[0]/AXChildren[1]",
+    "stop_skydive": "AXMenuBar[0]/AXChildren[4]/AXChildren[0]/AXChildren[2]"
+  },
+  "selectors": {
+    "input_role": "AXTextArea",
+    "input_description": "Instructions",
+    "usage_role": "AXStaticText",
+    "usage_description": "Usage",
+    "continue_role": "AXButton",
+    "continue_description": "Continue"
+  },
+  "execution": {
+    "mute_voice_by_default": true,
+    "poll_interval_sec": 0.35,
+    "submit_confirm_timeout_sec": 2.5,
+    "post_idle_file_grace_sec": 1.2,
+    "double_escape_interval_ms": 180
+  }
+}
