@@ -25,6 +25,7 @@ private let kBlockedFrontmostBundles: Set<String> = [
     "com.apple.SecurityAgent",
     "com.apple.CoreServicesUIAgent",
     "com.apple.UserNotificationCenter",
+    "com.apple.accessibility.universalAccessAuthWarn",
     "com.openai.sky.CUAService",
     "com.openai.sky.CUAService.AuthorizationPluginInstaller",
 ]
@@ -93,27 +94,74 @@ private func isExistingInstanceAlive(socketPath: String) -> Bool {
     return false
 }
 
-// MARK: - Security Dialog Guard
+// MARK: - Security Dialog Guard (Minimal, Non-Intrusive)
 
-private func checkNoSecurityDialogActive() -> String? {
+private func checkFrontmostSecurityDialog() -> String? {
     if let front = NSWorkspace.shared.frontmostApplication,
        let bid = front.bundleIdentifier,
        kBlockedFrontmostBundles.contains(bid) {
         return "Blocked: system security/permission dialog is frontmost (\(bid)). Complete or dismiss it manually."
     }
-    if let winList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-        for win in winList {
-            let owner = (win[kCGWindowOwnerName as String] as? String) ?? ""
-            let layer = (win[kCGWindowLayer as String] as? Int) ?? 0
-            let alpha = (win[kCGWindowAlpha as String] as? Double) ?? 1.0
-            if alpha > 0.01 && kSecurityProcessNames.contains(owner) && layer >= 0 {
-                if let bounds = win[kCGWindowBounds as String] as? [String: Any],
-                   let w = bounds["Width"] as? Double,
-                   let h = bounds["Height"] as? Double,
-                   w > 40 && h > 40 {
-                    return "Blocked: macOS security/authorization window (\(owner)) is visible on screen. Complete it manually first."
-                }
-            }
+    return nil
+}
+
+private func visibleSecurityWindows() -> [[String: Any]] {
+    let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+    var results: [[String: Any]] = []
+    guard let winList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return results
+    }
+    for win in winList {
+        let owner = (win[kCGWindowOwnerName as String] as? String) ?? ""
+        let layer = (win[kCGWindowLayer as String] as? Int) ?? 0
+        let alpha = (win[kCGWindowAlpha as String] as? Double) ?? 1.0
+        guard alpha > 0.01, layer >= 0, kSecurityProcessNames.contains(owner) else { continue }
+        guard let bounds = win[kCGWindowBounds as String] as? [String: Any],
+              let w = bounds["Width"] as? Double,
+              let h = bounds["Height"] as? Double,
+              w > 40 && h > 40 else { continue }
+        let ownerPid = (win[kCGWindowOwnerPID as String] as? Int) ?? -1
+        results.append([
+            "ownerName": owner,
+            "ownerPid": ownerPid,
+            "windowNumber": (win[kCGWindowNumber as String] as? Int) ?? 0,
+            "layer": layer,
+            "alpha": alpha,
+            "bounds": bounds,
+            "isFrontmost": ownerPid == Int(frontPid),
+        ])
+    }
+    return results
+}
+
+private func checkClickPointBlocked(_ targetPoint: CGPoint, targetPid: pid_t) -> String? {
+    if let frontBlock = checkFrontmostSecurityDialog() {
+        return frontBlock
+    }
+    guard let winList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return nil
+    }
+    // Front-to-back scan: block only if a visible security window sits in front of the target app at targetPoint.
+    for win in winList {
+        let layer = (win[kCGWindowLayer as String] as? Int) ?? 0
+        let alpha = (win[kCGWindowAlpha as String] as? Double) ?? 1.0
+        guard alpha > 0.01, layer >= 0 else { continue }
+        guard let bounds = win[kCGWindowBounds as String] as? [String: Any],
+              let x = bounds["X"] as? Double,
+              let y = bounds["Y"] as? Double,
+              let w = bounds["Width"] as? Double,
+              let h = bounds["Height"] as? Double else { continue }
+        let rect = CGRect(x: x, y: y, width: w, height: h)
+        guard rect.contains(targetPoint) else { continue }
+
+        let ownerPid = (win[kCGWindowOwnerPID as String] as? Int) ?? -1
+        if ownerPid == Int(targetPid) {
+            return nil
+        }
+        let owner = (win[kCGWindowOwnerName as String] as? String) ?? ""
+        if kSecurityProcessNames.contains(owner) && w > 40 && h > 40 {
+            let winNum = (win[kCGWindowNumber as String] as? Int) ?? 0
+            return "Blocked: macOS security/authorization window (\(owner), pid=\(ownerPid), win=\(winNum)) covers the click target. Complete it manually first."
         }
     }
     return nil
@@ -372,7 +420,7 @@ private func parseEventFlags(_ names: [String]) -> CGEventFlags {
 }
 
 private func postKeyStroke(keyCode: CGKeyCode, flags: CGEventFlags, targetPid: pid_t?) throws {
-    if let blockMsg = checkNoSecurityDialogActive() {
+    if targetPid == nil, let blockMsg = checkFrontmostSecurityDialog() {
         throw NSError(domain: "SkydiveBridge", code: 423, userInfo: [NSLocalizedDescriptionKey: blockMsg])
     }
     guard let src = CGEventSource(stateID: .hidSystemState),
@@ -457,7 +505,8 @@ private func handleRequest(_ req: [String: Any]) -> [String: Any] {
                     "bridgePid": getpid(),
                     "bridgeBundlePath": Bundle.main.bundlePath,
                     "frontmostBundleId": NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "",
-                    "securityBlock": checkNoSecurityDialogActive() as Any,
+                    "securityBlock": checkFrontmostSecurityDialog() as Any,
+                    "securityBlockWindows": visibleSecurityWindows(),
                     "apps": appsInfo,
                     "onscreenWindows": windowsInfo,
                 ]
@@ -586,9 +635,6 @@ private func handleRequest(_ req: [String: Any]) -> [String: Any] {
                     NSLocalizedDescriptionKey: "Accessibility permission not granted."
                 ])
             }
-            if let blockMsg = checkNoSecurityDialogActive() {
-                throw NSError(domain: "SkydiveBridge", code: 423, userInfo: [NSLocalizedDescriptionKey: blockMsg])
-            }
             let bundleId = (params["bundleId"] as? String) ?? "com.openai.sky.dive"
             guard let path = params["path"] as? String,
                   let action = params["action"] as? String else {
@@ -612,9 +658,6 @@ private func handleRequest(_ req: [String: Any]) -> [String: Any] {
                 throw NSError(domain: "SkydiveBridge", code: 401, userInfo: [
                     NSLocalizedDescriptionKey: "Accessibility permission not granted."
                 ])
-            }
-            if let blockMsg = checkNoSecurityDialogActive() {
-                throw NSError(domain: "SkydiveBridge", code: 423, userInfo: [NSLocalizedDescriptionKey: blockMsg])
             }
             let bundleId = (params["bundleId"] as? String) ?? "com.openai.sky.dive"
             guard let path = params["path"] as? String,
@@ -726,9 +769,6 @@ private func handleRequest(_ req: [String: Any]) -> [String: Any] {
                     NSLocalizedDescriptionKey: "Accessibility permission not granted."
                 ])
             }
-            if let blockMsg = checkNoSecurityDialogActive() {
-                throw NSError(domain: "SkydiveBridge", code: 423, userInfo: [NSLocalizedDescriptionKey: blockMsg])
-            }
             guard let text = params["text"] as? String else {
                 throw NSError(domain: "SkydiveBridge", code: 400, userInfo: [
                     NSLocalizedDescriptionKey: "Missing 'text'."
@@ -739,6 +779,10 @@ private func handleRequest(_ req: [String: Any]) -> [String: Any] {
             let selectAllFirst = (params["selectAllFirst"] as? Bool) ?? false
             let submitReturn = (params["submitReturn"] as? Bool) ?? false
             let mode = (params["mode"] as? String) ?? "hid"
+
+            if mode != "pid", let blockMsg = checkFrontmostSecurityDialog() {
+                throw NSError(domain: "SkydiveBridge", code: 423, userInfo: [NSLocalizedDescriptionKey: blockMsg])
+            }
 
             let app = try findRunningApp(bundleId: bundleId)
             if !app.isActive {
@@ -769,8 +813,7 @@ private func handleRequest(_ req: [String: Any]) -> [String: Any] {
 
             let targetPid: pid_t? = (mode == "pid") ? app.processIdentifier : nil
             if targetPid == nil {
-                // Verify target app is frontmost or floating non-activating panel (Skydive often uses NSPanel nonactivatingPanel)
-                if let blockMsg = checkNoSecurityDialogActive() {
+                if let blockMsg = checkFrontmostSecurityDialog() {
                     throw NSError(domain: "SkydiveBridge", code: 423, userInfo: [NSLocalizedDescriptionKey: blockMsg])
                 }
             }
@@ -810,9 +853,6 @@ private func handleRequest(_ req: [String: Any]) -> [String: Any] {
                     NSLocalizedDescriptionKey: "Accessibility permission not granted."
                 ])
             }
-            if let blockMsg = checkNoSecurityDialogActive() {
-                throw NSError(domain: "SkydiveBridge", code: 423, userInfo: [NSLocalizedDescriptionKey: blockMsg])
-            }
             guard let text = params["text"] as? String else {
                 throw NSError(domain: "SkydiveBridge", code: 400, userInfo: [
                     NSLocalizedDescriptionKey: "Missing 'text'."
@@ -823,6 +863,9 @@ private func handleRequest(_ req: [String: Any]) -> [String: Any] {
             let submitReturn = (params["submitReturn"] as? Bool) ?? false
             let app = try findRunningApp(bundleId: bundleId)
             let targetPid: pid_t? = (mode == "pid") ? app.processIdentifier : nil
+            if targetPid == nil, let blockMsg = checkFrontmostSecurityDialog() {
+                throw NSError(domain: "SkydiveBridge", code: 423, userInfo: [NSLocalizedDescriptionKey: blockMsg])
+            }
 
             guard let src = CGEventSource(stateID: .hidSystemState) else {
                 throw NSError(domain: "SkydiveBridge", code: 500, userInfo: [
@@ -833,7 +876,7 @@ private func handleRequest(_ req: [String: Any]) -> [String: Any] {
             let chunkSize = 16
             var idx = 0
             while idx < utf16.count {
-                if let blockMsg = checkNoSecurityDialogActive() {
+                if targetPid == nil, let blockMsg = checkFrontmostSecurityDialog() {
                     throw NSError(domain: "SkydiveBridge", code: 423, userInfo: [NSLocalizedDescriptionKey: blockMsg])
                 }
                 let end = min(idx + chunkSize, utf16.count)
@@ -867,9 +910,6 @@ private func handleRequest(_ req: [String: Any]) -> [String: Any] {
                     NSLocalizedDescriptionKey: "Accessibility permission not granted."
                 ])
             }
-            if let blockMsg = checkNoSecurityDialogActive() {
-                throw NSError(domain: "SkydiveBridge", code: 423, userInfo: [NSLocalizedDescriptionKey: blockMsg])
-            }
             let bundleId = (params["bundleId"] as? String) ?? "com.openai.sky.dive"
             guard let path = params["path"] as? String else {
                 throw NSError(domain: "SkydiveBridge", code: 400, userInfo: [
@@ -898,6 +938,9 @@ private func handleRequest(_ req: [String: Any]) -> [String: Any] {
             AXValueGetValue(unsafeBitCast(sizeRef, to: AXValue.self), .cgSize, &size)
 
             let targetPoint = CGPoint(x: pos.x + size.width / 2.0 + offsetX, y: pos.y + size.height / 2.0 + offsetY)
+            if let blockMsg = checkClickPointBlocked(targetPoint, targetPid: app.processIdentifier) {
+                throw NSError(domain: "SkydiveBridge", code: 423, userInfo: [NSLocalizedDescriptionKey: blockMsg])
+            }
             let originalMouse = CGEvent(source: nil)?.location
 
             guard let src = CGEventSource(stateID: .hidSystemState),

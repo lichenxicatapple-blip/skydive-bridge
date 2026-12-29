@@ -96,7 +96,7 @@ else:
 
 ## 安全与运行机制
 
-- **系统弹窗熔断**：注入任何 `CGEvent` 前均会检查当前屏幕窗口归属；一旦发现 `SecurityAgent`、`CoreServicesUIAgent` 或 `UserNotificationCenter` 在屏幕上，立即拒绝注入并返回 `423` 错误，绝不自动点击系统权限弹窗。
+- **系统弹窗最小保护**：仅在 `SecurityAgent`、`CoreServicesUIAgent`、`UserNotificationCenter`、`universalAccessAuthWarn` 等系统权限弹窗处于前台（`frontmost`）时拦 HID 键入，或在其直接盖住点击坐标时拦点击（返回 `423`）；后台残留窗口不再误拦正常使用，`status` 通过 `securityBlockWindows` 透出命中窗口明细。
 - **物理鼠标暂停**：运行期间人工大幅移动物理鼠标会触发 Skydive 官方暂停保护（`paused=True`），执行期间请勿移动鼠标。
 - **防息屏保护**：任务执行期间自动持有 `caffeinate -diu` 断言，防止长任务中途触发系统空闲锁屏。
 

@@ -96,7 +96,7 @@ else:
 
 ## Safety & Operational Notes
 
-- **Security dialog circuit breaker**: `SkydiveBridge.app` checks active window owners before injecting any `CGEvent`. If `SecurityAgent`, `CoreServicesUIAgent`, or `UserNotificationCenter` is on screen, injection aborts with HTTP-style error `423` so permission dialogs are never auto-clicked.
+- **Security dialog circuit breaker**: `SkydiveBridge.app` blocks HID key injection only when a macOS security/authorization dialog is frontmost (`SecurityAgent`, `CoreServicesUIAgent`, `UserNotificationCenter`, or `universalAccessAuthWarn`), and blocks `click_element_center` only when such a window sits directly over the click point (`423`). Background dialogs do not block normal runs; `status` reports any visible security windows under `securityBlockWindows`.
 - **Physical mouse pause**: Moving the physical mouse pauses Skydive by design. Hands off the mouse during execution.
 - **Sleep prevention**: Active runs hold a `caffeinate -diu` assertion so idle screen lock does not freeze the GUI mid-task.
 
