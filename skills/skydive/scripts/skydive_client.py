@@ -663,12 +663,14 @@ class Skydive:
         p_voice = menus_cfg.get("voice_toggle", "AXMenuBar[0]/AXChildren[4]/AXChildren[0]/AXChildren[1]")
 
         _, comp_title = self.transport.get_attr(p_comp, "AXTitle", self.skydive_bundle_id)
-        if comp_title and "Show Composer" in str(comp_title):
+        last_toggle_ts = 0.0
+        if comp_title and "Show Composer" in str(comp_title) and not self._has_launcher_window(self.skydive_bundle_id):
             self.transport.call(
                 "perform_action",
                 {"bundleId": self.skydive_bundle_id, "path": p_comp, "action": "AXPress"},
             )
-            time.sleep(0.3)
+            last_toggle_ts = time.monotonic()
+            time.sleep(0.35)
 
         if mute_voice is None:
             mute_voice = bool(self.profile.get("execution", {}).get("mute_voice_by_default", True))
@@ -682,31 +684,45 @@ class Skydive:
                 time.sleep(0.2)
 
         state = self.session_state(activate_first=True)
-        ready_deadline = time.monotonic() + 7.0
+        ready_deadline = time.monotonic() + 8.0
         sent_cmd_d = False
         while not state.input_path and time.monotonic() < ready_deadline:
+            now = time.monotonic()
             _, comp_title2 = self.transport.get_attr(p_comp, "AXTitle", self.skydive_bundle_id)
-            if comp_title2 and "Show Composer" in str(comp_title2):
+            has_launcher = self._has_launcher_window(self.skydive_bundle_id)
+
+            # Avoid toggling the composer closed while Skydive's async Show Composer animation/title lags (~0.5-1s).
+            if (
+                comp_title2
+                and "Show Composer" in str(comp_title2)
+                and not has_launcher
+                and (now - last_toggle_ts) >= 1.8
+            ):
                 try:
                     self.transport.call(
                         "perform_action",
                         {"bundleId": self.skydive_bundle_id, "path": p_comp, "action": "AXPress"},
                     )
-                    time.sleep(0.3)
+                    last_toggle_ts = time.monotonic()
                 except SkydiveError:
                     pass
-            elif not sent_cmd_d:
-                # Freshly cold-started Skydive opens with text input collapsed; Cmd+D reveals 'Instructions'
+            elif (
+                not sent_cmd_d
+                and comp_title2
+                and "Hide Composer" in str(comp_title2)
+                and has_launcher
+                and (now - last_toggle_ts) >= 1.2
+            ):
+                # Freshly cold-started Skydive opens with text input collapsed; Cmd+D reveals 'Instructions'.
                 sent_cmd_d = True
                 try:
                     self.transport.call("activate_app", {"bundleId": self.skydive_bundle_id})
                     time.sleep(0.15)
                     self.transport.call("send_key", {"keyCode": 2, "flags": ["command"], "mode": "hid"})
-                    time.sleep(0.35)
                 except SkydiveError:
                     pass
-            else:
-                time.sleep(0.35)
+
+            time.sleep(0.25)
             state = self.session_state(activate_first=True)
         if not state.input_path:
             raise SkydiveError(
@@ -1185,6 +1201,15 @@ class Skydive:
                 self.transport.call("send_key", {"keyCode": 36, "flags": [], "mode": "hid"})
 
         raise SkydiveError("Prompt was pasted into Skydive, but Return did not trigger submission within timeout.")
+
+    def _has_launcher_window(self, bundle_id: str) -> bool:
+        ok_w, w_val = self.transport.get_attr("", "AXWindows", bundle_id)
+        nw = _parse_array_len(w_val) if ok_w else 0
+        for wi in range(nw):
+            _, title = self.transport.get_attr(f"AXWindows[{wi}]", "AXTitle", bundle_id)
+            if title == "Skydive Launcher":
+                return True
+        return False
 
     def _fast_find_in_windows(self, bundle_id: str) -> Tuple[Optional[str], Optional[str], Optional[str], bool]:
         """Lightweight walk across Skydive windows prioritizing 'Skydive Launcher' (<35ms)."""
